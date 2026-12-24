@@ -7,7 +7,7 @@ setrecursionlimit(10000)
 BIT = [1 << i for i in range(40)]
 
 
-def solve_one(universe_size, masks, degrees):
+def solve_one(universe_size, masks):
     full = (1 << universe_size) - 1
     unique = set(masks)
     unique.discard(0)
@@ -32,26 +32,24 @@ def solve_one(universe_size, masks, degrees):
     # a single to_bytes call instead of recounting every subset.
     element_sets = [[] for _ in range(universe_size)]
     counters = [0] * universe_size
+    blocked = [0] * universe_size
+    initial_packed = 0
     for index, mask in enumerate(ordered):
         field = 1 << (8 * index)
+        initial_packed += sizes[index] * field
         rest = mask
         while rest:
             low = rest & -rest
             element = low.bit_length() - 1
             element_sets[element].append(index)
             counters[element] |= field
+            blocked[element] |= mask
             rest ^= low
-    blocked = []
-    for candidates in element_sets:
-        union_of_candidates = 0
-        for index in candidates:
-            union_of_candidates |= ordered[index]
-        blocked.append(union_of_candidates)
-    initial_packed = 0
-    for index, size in enumerate(sizes):
-        initial_packed += size << (8 * index)
 
+    degrees = [len(candidates) for candidates in element_sets]
     rarest = sorted(range(universe_size), key=degrees.__getitem__)
+    rarest_candidates = [(BIT[element], element_sets[element])
+                         for element in rarest]
 
     # Greedy upper bound, reading gains from the packed counter.
     uncovered = full
@@ -91,6 +89,30 @@ def solve_one(universe_size, masks, degrees):
     if lower >= upper:
         return upper
 
+    # Beam search for a better incumbent: keep the widest few uncovered
+    # masks with the fewest elements left after each subset, branching on
+    # a rare uncovered element.  A tighter upper bound means the proof
+    # below only has to rule out one fewer subset than a cover that
+    # usually already is optimal.
+    width = 24 if upper - lower >= 2 else 12
+    states = {full}
+    depth = 0
+    while states and depth < upper - 1:
+        next_states = set()
+        for uncovered in states:
+            for bit, candidates in rarest_candidates:
+                if uncovered & bit:
+                    break
+            for index in candidates:
+                next_states.add(uncovered & ~ordered[index])
+        depth += 1
+        if 0 in next_states:
+            upper = depth
+            break
+        states = set(sorted(next_states, key=int.bit_count)[:width])
+    if lower >= upper:
+        return upper
+
     failed = {}
 
     def search(uncovered, budget, packed):
@@ -102,16 +124,6 @@ def solve_one(universe_size, masks, degrees):
         if pop > budget * max_size:
             failed[uncovered] = budget
             return False
-        # Packing bound, abandoning as soon as it exceeds the budget.
-        packing = 0
-        remaining = uncovered
-        while remaining:
-            element = (remaining & -remaining).bit_length() - 1
-            packing += 1
-            if packing > budget:
-                failed[uncovered] = budget
-                return False
-            remaining &= ~blocked[element]
         # Top-gains bound: the budget largest gains must reach the number
         # of uncovered elements.  Gains are bytes, so counting how many
         # subsets have each gain value finds the largest ones without a
@@ -134,6 +146,16 @@ def solve_one(universe_size, masks, degrees):
             return False
         if budget == 1:
             return True
+        # Packing bound, abandoning as soon as it exceeds the budget.
+        packing = 0
+        remaining = uncovered
+        while remaining:
+            element = (remaining & -remaining).bit_length() - 1
+            packing += 1
+            if packing > budget:
+                failed[uncovered] = budget
+                return False
+            remaining &= ~blocked[element]
         # Every subset in a cover of this budget needs at least this gain:
         # the other budget-1 subsets gain at most the largest budget-1
         # gains between them.
@@ -141,13 +163,18 @@ def solve_one(universe_size, masks, degrees):
         if threshold < 1:
             threshold = 1
         # Branch on the uncovered element with the fewest viable subsets,
-        # checking the rarest few uncovered elements.
+        # checking the rarest few uncovered elements.  With a threshold
+        # of one every subset containing the element is viable, so the
+        # rarest uncovered element already branches least.
         candidates = None
         checked = 0
-        for element in rarest:
-            if not uncovered & BIT[element]:
+        for bit, element_candidates in rarest_candidates:
+            if not uncovered & bit:
                 continue
-            viable = [index for index in element_sets[element]
+            if threshold <= 1:
+                candidates = list(element_candidates)
+                break
+            viable = [index for index in element_candidates
                       if gains[index] >= threshold]
             if not viable:
                 failed[uncovered] = budget
@@ -177,10 +204,9 @@ def solve_one(universe_size, masks, degrees):
                 low = rest & -rest
                 child_packed -= counters[low.bit_length() - 1]
                 rest ^= low
-            if search(uncovered & ~ordered[index], budget - 1, child_packed):
+            if search(uncovered ^ gain, budget - 1, child_packed):
                 return True
-        if failed.get(uncovered, -1) < budget:
-            failed[uncovered] = budget
+        failed[uncovered] = budget
         return False
 
     # Find a cover, then ask for one fewer and prove it impossible.
@@ -204,17 +230,15 @@ def solve(data):
         subset_count = numbers[position + 1]
         position += 2
         masks = []
-        degrees = [0] * universe_size
         for _ in range(subset_count):
             size = numbers[position]
             position += 1
             mask = 0
             for element in numbers[position:position + size]:
                 mask |= BIT[element]
-                degrees[element] += 1
             position += size
             masks.append(mask)
-        answers.append(str(solve_one(universe_size, masks, degrees)))
+        answers.append(str(solve_one(universe_size, masks)))
     return "\n".join(answers) + "\n"
 
 
